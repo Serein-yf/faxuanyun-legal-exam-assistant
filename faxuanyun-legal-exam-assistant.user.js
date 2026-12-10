@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         甘肃省国家工作人员学法考试平台自动答题助手
+// @name        小改学法考试平台自动答题助手
 // @namespace    https://github.com/GNAYIEL/faxuanyun-legal-exam-assistant
 // @version      3.0.0
-// @description  甘肃省国家工作人员学法考试平台（法宣在线）自动答题助手：结构化题库 + 站点适配层 + AI / 百度双通道查答案，含 193 项内置自检
+// @description  国家工作人员学法考试平台（法宣在线）自动答题助手：结构化题库 + 站点适配层 + AI / 百度双通道查答案，含 193 项内置自检
 // @author       Gnayiel
 // @license      MIT
 // @match        *://*.faxuanyun.com/*
@@ -4586,8 +4586,8 @@
      * 平台改版/自定义皮肤匹配不到时，collectResult 会回退到全页扫描，功能不变。
      */
     const RESULT_CARD_SELECTOR = '.answer-card, .answerCard, .answer_card, .answer-sheet, .answerSheet,'
-        + ' [class*="answer-card"], [class*="answerCard"], [class*="answer_card"],'
-        + ' [id*="answerCard"], [id*="answer-card"], [class*="答题卡"], [id*="答题卡"]';
++ ' [class*="answer-card"], [class*="answerCard"], [class*="answer_card"],'
++ ' [id*="answerCard"], [id*="答题卡"], ul.answerList, .answerList li';
 
     function resultCardScopes(roots) {
         const out = [], seen = new Set();
@@ -4628,52 +4628,83 @@
      * 结果落在 { 题号: 'correct' | 'wrong' | 'unanswered' }
      */
     function collectResult(rootsIn, legendIn) {
-        const roots = rootsIn || resultRoots();
-        const legend = legendIn || readLegendColors(roots);
-        if (Object.keys(legend).length) dbg(`图例参考色：${JSON.stringify(legend)}`);
-        const seen = {};
-        const rank = { unanswered: 1, wrong: 2, correct: 3 };
-        // 1) 先收集「整段文本就是一个数字」的可见元素（答题卡格子）
-        const cardScopes = resultCardScopes(roots);
-        let cells = cardScopes.length ? collectNumberCells(cardScopes) : [];
-        if (!cells.length) {
-            if (cardScopes.length) dbg(`答题卡容器内没找到题号格子，回退全页扫描（${cardScopes.length} 个容器）`);
-            cells = collectNumberCells(roots);
-        }
-        if (!cells.length) {
-            dbg(`答题卡扫描：${roots.length} 个文档里没找到题号格子`);
-            return seen;
-        }
-        // 2) 锁定「答题卡容器」：取包含最多格子的祖先，避免把页面上孤立的数字（分数、页码、
-        //    题号导航）也当成题号，更避免它们用一个误判的 correct 覆盖真实判定
-        let card = null, bestCount = 0;
-        const probe = cells.length > 120 ? cells.slice(0, 120) : cells;   // 长卷子限制搜索量
-        for (const { el } of probe) {
-            let p = el.parentElement, depth = 0;
-            while (p && depth++ < 6) {
-                let cnt = 0;
-                for (const c of cells) if (p.contains(c.el)) cnt++;
-                if (cnt > bestCount) { bestCount = cnt; card = p; }
-                p = p.parentElement;
+    const roots = rootsIn || resultRoots();
+    const legend = legendIn || readLegendColors(roots);
+    if (Object.keys(legend).length) dbg(`图例参考色：${JSON.stringify(legend)}`);
+    const seen = {};
+    const rank = { unanswered: 1, wrong: 2, correct: 3 };
+
+    // =====================新增：适配 answerList 新版答题卡分支=====================
+    let answerListUl = null;
+    for(const r of roots){
+        answerListUl = r.querySelector('ul.answerList');
+        if(answerListUl) break;
+    }
+    if(answerListUl){
+        dbg(`✅命中新版答题卡 ul.answerList，使用class=wrong模式解析，跳过颜色图例逻辑`);
+        const liList = answerListUl.querySelectorAll('li');
+        for(const li of liList){
+            const span = li.querySelector('span');
+            if(!span) continue;
+            const numText = span.textContent.trim();
+            const qNum = parseInt(numText,10);
+            if(isNaN(qNum) || qNum <1) continue;
+            // 核心规则：class包含 wrong 就是答错，其余答对
+            if(li.classList.contains('wrong')){
+                seen[qNum] = 'wrong';
+            }else{
+                seen[qNum] = 'correct';
             }
         }
-        const scope = (card && bestCount >= 3) ? cells.filter(c => card.contains(c.el)) : cells;
-        if (scope.length < cells.length) {
-            dbg(`答题卡容器锁定：${scope.length}/${cells.length} 个数字格子，其余 ${cells.length - scope.length} 个视为无关数字已忽略`);
+        dbg(`answerList解析完毕，共识别${Object.keys(seen).length}道题目`);
+        return seen; //直接返回结果，不走后面颜色扫描逻辑
+    }
+    // =============================================================================
+
+    let cardScopes = resultCardScopes(roots);
+    let cells = cardScopes.length ? collectNumberCells(cardScopes) : [];
+    let isFallbackFullScan = false;
+
+    if (!cells.length) {
+        dbg(`答题卡容器内没找到题号格子，回退全页扫描（${cardScopes.length} 个容器）`);
+        cells = collectNumberCells(roots);
+        isFallbackFullScan = true;
+        if(isFallbackFullScan && cells.length > 60){
+            dbg(`⚠️全页扫描识别到${cells.length}个题号，疑似大量干扰元素，终止自动解析！请使用【手动对账】功能`);
+            return {};
         }
-        // 3) 逐格判定；同一题号在多处出现时按「对 / 错 / 未答」的优先级合并
-        for (const { el, n } of scope) {
-            const v = cellVerdict(el, legend);
-            if (!v) continue;
-            if (!seen[n] || rank[v] > rank[seen[n]]) seen[n] = v;
-        }
-        if (!Object.keys(seen).length) {
-            dbg(`答题卡扫描：${scope.length} 个格子都没判定出对错（图例 ${Object.keys(legend).join('/') || '无'}）`);
-        }
-        return seen;
     }
 
-    /** 从页面读分数与总分 */
+    // --------下面保留原来全部旧代码，兼容旧版答题卡---------
+    let bestCount = 0;
+    let card = null;
+    const probe = cells.length > 120 ? cells.slice(0,120) : cells;
+    for(const {el} of probe){
+        let p = el.parentElement;
+        let depth = 0;
+        while(p && depth++ <6){
+            let cnt =0;
+            for(const c of cells) if(p.contains(c.el)) cnt++;
+            if(cnt>bestCount){ bestCount = cnt; card = p; }
+            p = p.parentElement;
+        }
+    }
+    const scope = (card && bestCount >=3) ? cells.filter(c=>card.contains(c.el)) : cells;
+    if(scope.length < cells.length){
+        dbg(`答题卡容器锁定：${scope.length}/${cells.length}个数字格子，其余${cells.length-scope.length}个视为无关数字已忽略`);
+    }
+
+    for(const {el,n} of scope){
+        const v = cellVerdict(el, legend);
+        if(!v) continue;
+        if(!seen[n] || rank[v] > rank[seen[n]]) seen[n] = v;
+    }
+    if(!Object.keys(seen).length){
+        dbg(`答题卡扫描：${scope.length}个格子都没判定出对错（图例 ${Object.keys(legend).join('/')||'无'}）`);
+    }
+    return seen;
+}
+        
     function readScore(body) {
         const txt = body === undefined ? resultBodyText() : body;
         let m = txt.match(/您的分数\s*(?:为)?\s*[:：]?\s*(\d{1,3})\s*分/)
